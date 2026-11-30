@@ -124,3 +124,49 @@ describe("prompt caching of the source records", () => {
     expect(b[1].text).toContain("Second draft");
   });
 });
+
+describe("mail themes that are still building", () => {
+  const mail = (id: string): NormalizedEvent => ({
+    ...pr(0),
+    provider: "GMAIL",
+    externalId: `gmail:${id}`,
+    kind: "gmail.thread",
+    title: id,
+    occurredAt: new Date(Date.now() - 3600_000),
+    payload: {},
+  });
+
+  function waitingModel() {
+    const calls = { themes: 0 };
+    const model: StoryModel = {
+      ...countingModel().model,
+      groupThemes: async (evs) => {
+        calls.themes++;
+        return { themes: [{ eventIds: evs.map((e) => e.id), theme: "US groundwork", ready: false, reason: "" }] };
+      },
+    };
+    return { model, calls };
+  }
+
+  it("aren't sent to the model again until the mail or the day changes", async () => {
+    const { makeUser } = await import("./helpers");
+    const me = await makeUser();
+    const gmail = await makeSource({ provider: "GMAIL", ownerId: me.id });
+    await ingestEvents(gmail, [mail("intro"), mail("coffee")]);
+    const { model, calls } = waitingModel();
+    const now = new Date();
+
+    expect((await runPipeline({ model, settleMinutes: 0, now })).waiting).toBe(2);
+    expect((await runPipeline({ model, settleMinutes: 0, now: new Date(now.getTime() + 60_000) })).waiting).toBe(2);
+    expect(calls.themes).toBe(1);
+
+    // New mail: asked again.
+    await ingestEvents(gmail, [mail("conference")]);
+    await runPipeline({ model, settleMinutes: 0, now: new Date(now.getTime() + 120_000) });
+    expect(calls.themes).toBe(2);
+
+    // The next day: asked again, since a theme can turn ready as time passes.
+    await runPipeline({ model, settleMinutes: 0, now: new Date(now.getTime() + 24 * 3600_000) });
+    expect(calls.themes).toBe(3);
+  });
+});

@@ -56,6 +56,8 @@ enum EventStatus {
   IGNORED
   CLUSTERED
   FAILED
+  /// Part of a story being written through the Batch API (see StoryJob). Back to PENDING if that fails.
+  WRITING
 }
 
 enum SuggestionStatus {
@@ -590,6 +592,29 @@ model AuditEvent {
 }
 
 /// Lease that keeps overlapping cron invocations from processing the same events.
+/// A story being written through the Message Batches API, between scheduled runs. Holds no record
+/// content: the records are read again by id at each step, so retention and deletion still apply.
+model StoryJob {
+  id          String   @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String   @default("")
+  /// Same key as the Suggestion it becomes.
+  clusterKey  String   @unique
+  partition   String
+  eventIds    String[]
+  theme       String?
+  /// "write" (waiting for the draft) or "check" (waiting for the fact-check).
+  stage       String
+  /// The batch the current stage was sent in; null until it's sent.
+  batchId     String?
+  /// The writer's draft, once it's back.
+  draft       Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([workspaceId, stage])
+}
+
 model PipelineLease {
   name        String   @id
   holder      String

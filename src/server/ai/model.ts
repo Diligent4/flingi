@@ -49,6 +49,39 @@ export interface StoryModel {
   verifyStory(events: ModelEvent[], story: StoryOutput, voice?: Voice, rules?: string[]): Promise<VerificationOutput>;
 }
 
+/** One step of a story, sent through the Message Batches API. */
+export type BatchStep =
+  | { customId: string; kind: "write"; req: StoryRequest }
+  | { customId: string; kind: "verify"; events: ModelEvent[]; story: StoryOutput; voice?: Voice; rules?: string[] };
+
+/** What came back for one step: the parsed answer, or why there isn't one (the step is then run directly). */
+export type BatchStepResult = (
+  | { ok: true; kind: "write"; output: StoryOutput }
+  | { ok: true; kind: "verify"; output: VerificationOutput }
+  | { ok: false; error: string }
+) & {
+  /** What the request used, if it ran. Counted with chargeBatch when the result is used, so a batch read twice isn't counted twice. */
+  usage?: { model: string; input: number; output: number; cacheRead: number; cacheWrite: number };
+};
+
+/**
+ * A model that can also write and fact-check stories through the Message Batches API, at half
+ * price, for scheduled runs that nobody is waiting on.
+ */
+export interface BatchStoryModel extends StoryModel {
+  /** Sends the steps as one batch and returns its id. */
+  submitBatch(steps: BatchStep[]): Promise<string>;
+  /** Results by custom id once the batch has ended; null while it's still running; an empty map if the batch is gone. */
+  batchResults(batchId: string): Promise<Map<string, BatchStepResult> | null>;
+  /** Adds a result's usage to what this instance has spent. */
+  chargeBatch?(result: BatchStepResult): void;
+}
+
+export function canBatch(model: StoryModel): model is BatchStoryModel {
+  const m = model as Partial<BatchStoryModel>;
+  return typeof m.submitBatch === "function" && typeof m.batchResults === "function";
+}
+
 export class ModelUnavailableError extends Error {}
 
 /**

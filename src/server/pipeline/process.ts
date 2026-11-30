@@ -4,16 +4,18 @@ import { sha256, randomToken } from "@/lib/crypto";
 import { decide, effectivePolicy, type Policy, type ProviderName } from "@/lib/policy";
 import { DEFAULT_DETAIL, Detail, getCompanyRules } from "@/server/rules";
 import { ModelAccountError, type ModelEvent, type StoryModel } from "@/server/ai/model";
+import type { ThemeOutput } from "@/server/ai/schemas";
 import { publishImmediately, scheduleSuggestion } from "@/server/publishing";
 import { providerName } from "@/server/evidence";
 import { storyPeople } from "@/server/people";
 import { generateStory } from "./generate";
+import { batchingEnabled, queueStories } from "./batch";
 import { coverageNote, coveringPosts, mailCoverage, nothingNew, skipCovered } from "./shared-mail";
 import { getVoice, type Voice } from "@/server/voice";
 import type { Prisma, Source, SourceEvent } from "@/generated/prisma/client";
 import { setting } from "@/lib/setting";
 
-type EventWithSource = SourceEvent & { source: Source };
+export type EventWithSource = SourceEvent & { source: Source };
 
 const RELEVANCE_FLOOR = 0.45;
 const MAX_ATTEMPTS = 3;
@@ -42,7 +44,7 @@ async function leaseName(name: string) {
   return `${name}:${await requireWorkspaceId("pipeline lease")}`;
 }
 
-async function acquireLease(base: string, ms: number): Promise<string | null> {
+export async function acquireLease(base: string, ms: number): Promise<string | null> {
   const name = await leaseName(base);
   const holder = randomToken(8);
   const now = new Date();
@@ -55,7 +57,7 @@ async function acquireLease(base: string, ms: number): Promise<string | null> {
   return rows[0]?.holder === holder ? holder : null;
 }
 
-async function releaseLease(base: string, holder: string) {
+export async function releaseLease(base: string, holder: string) {
   await db.pipelineLease.updateMany({ where: { name: await leaseName(base), holder }, data: { lockedUntil: new Date(0) } });
 }
 
@@ -133,6 +135,8 @@ export interface PipelineReport {
   failed: number;
   /** Mail threads held back because their theme is still building. */
   waiting?: number;
+  /** Stories sent to be written through the Batch API; they finish in a later run. */
+  queued?: number;
   skipped?: string;
 }
 
@@ -143,6 +147,12 @@ const isMail = (e: { provider: string }) => e.provider === "GMAIL";
 
 export interface PipelineOptions {
   model: StoryModel;
+  /**
+   * Write stories through the Message Batches API at half price, finishing them in later runs
+   * (see batch.ts). Only for scheduled runs that nobody is watching, and only with a model that
+   * can batch; FLINGI_BATCH=false turns it off.
+   */
+  batch?: boolean;
   now?: Date;
   isDemo?: boolean;
   /** Minutes to wait after an event before consolidating, so related records can arrive. */
@@ -239,7 +249,7 @@ export async function runPipeline(opts: PipelineOptions): Promise<PipelineReport
       const hasMail = all.some(isMail);
       const events = hasMail ? [] : all;
       if (hasMail) {
-        for (const t of await mailThemes(all, names, opts.model, now)) {
+        for (const t of await mailThemes(partition, all, names, opts.model, now)) {
           const oldest = Math.min(...t.cluster.map((e) => e.occurredAt.getTime()));
           if (t.ready || now.getTime() - oldest >= MAIL_THEME_MAX_MS) work.push({ partition, cluster: t.cluster, theme: t.theme });
           else report.waiting = (report.waiting ?? 0) + t.cluster.length;
@@ -262,13 +272,15 @@ export async function runPipeline(opts: PipelineOptions): Promise<PipelineReport
       await progress("Grouping related activity", 0.3 + 0.1 * (grouped / partitions.size));
     }
 
-    // Stage 5 and 6: write, check and decide, one story at a time.
-    for (const [i, { partition, cluster, theme }] of work.entries()) {
+    // Stage 5 and 6: write, check and decide, one story at a time. In batch mode the stories are
+    // sent off to be written and decided in later runs; only what couldn't be sent is done here.
+    const direct = opts.batch && batchingEnabled(opts.model) ? await queueStories(opts.model, work, names, voice, report) : work;
+    for (const [i, { partition, cluster, theme }] of direct.entries()) {
       if (outOfTime()) {
         report.skipped = "Time budget reached; remaining events wait for the next run";
         break;
       }
-      await progress("Writing stories", 0.4 + 0.6 * (i / work.length), `${i + 1} of ${work.length}`);
+      await progress("Writing stories", 0.4 + 0.6 * (i / direct.length), `${i + 1} of ${direct.length}`);
       try {
         const outcome = await processCluster(cluster, partition, names, opts, now, voice, theme);
         if (outcome !== "covered") report.stories++;
@@ -294,12 +306,12 @@ export async function runPipeline(opts: PipelineOptions): Promise<PipelineReport
  * Groups one person's mail into themes. Models without theme support, or a
  * failed call, fall back to ordinary clustering with every group ready.
  */
-async function mailThemes(mail: EventWithSource[], names: Map<string, string>, model: StoryModel, now: Date) {
+async function mailThemes(partition: string, mail: EventWithSource[], names: Map<string, string>, model: StoryModel, now: Date) {
   const ids = mail.map((e) => e.id);
   const pick = (group: string[]) => mail.filter((e) => group.includes(e.id));
   if (model.groupThemes) {
     try {
-      const out = await model.groupThemes(mail.map((e) => toModelEvent(e, names)), now);
+      const out = await rememberedThemes(partition, mail, now, () => model.groupThemes!(mail.map((e) => toModelEvent(e, names)), now));
       const groups = sanitizeClusters(out.themes.map((t) => t.eventIds), ids);
       return groups.map((group) => {
         // sanitizeClusters keeps order and adds leftovers as singletons at the end.
@@ -321,6 +333,30 @@ async function mailThemes(mail: EventWithSource[], names: Map<string, string>, m
   return groups.map((group) => ({ cluster: pick(group), theme: undefined as string | undefined, ready: true }));
 }
 
+/**
+ * A theme that's still building keeps its mail pending, so every scheduled run would send the
+ * same mail to the model again, several times a day for up to MAIL_THEME_MAX_DAYS. The answer is
+ * kept per person instead, and reused while the request would be the same: the same day (the
+ * model is told the date, and a theme can turn ready as days pass) and the same records.
+ */
+async function rememberedThemes(partition: string, mail: EventWithSource[], now: Date, ask: () => Promise<ThemeOutput>): Promise<ThemeOutput> {
+  const key = `pipeline.mailThemes.${partition}`;
+  const inputs = sha256(
+    [now.toISOString().slice(0, 10), ...mail.map((e) => `${e.id}:${e.contentHash}`).sort()].join("|"),
+  );
+  const row = await db.setting.findFirst({ where: { key } });
+  const saved = row?.value as { inputs?: string; out?: ThemeOutput } | undefined;
+  if (saved?.inputs === inputs && saved.out) return saved.out;
+  const out = await ask();
+  const value = { inputs, out } as unknown as Prisma.InputJsonValue;
+  await db.setting.upsert({
+    where: { workspaceId_key: { workspaceId: await requireWorkspaceId("pipeline"), key } },
+    create: { key, value },
+    update: { value },
+  });
+  return out;
+}
+
 /** Ensures every id appears in exactly one cluster and no unknown ids are introduced. */
 export function sanitizeClusters(groups: string[][], allIds: string[]): string[][] {
   const known = new Set(allIds);
@@ -335,7 +371,7 @@ export function sanitizeClusters(groups: string[][], allIds: string[]): string[]
   return out;
 }
 
-async function markFailed(events: { id: string; attempts: number }[], err: unknown) {
+export async function markFailed(events: { id: string; attempts: number }[], err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   for (const e of events) {
     await db.sourceEvent.update({
@@ -371,6 +407,9 @@ async function relatedPostsFor(events: EventWithSource[]) {
   return posts.map((p) => ({ id: p.id, headline: p.headline, summary: p.summary, publishedAt: p.publishedAt.toISOString() }));
 }
 
+export type Outcome = "published" | "scheduled" | "needsApproval" | "rejected" | "covered";
+
+/** Writes, checks and decides one story, start to finish. */
 async function processCluster(
   cluster: EventWithSource[],
   partition: string,
@@ -379,13 +418,28 @@ async function processCluster(
   now: Date,
   voice: Voice,
   theme?: string,
-): Promise<"published" | "scheduled" | "needsApproval" | "rejected" | "covered"> {
+): Promise<Outcome> {
+  const prepared = await prepareCluster(cluster, partition, names, voice, theme);
+  if (typeof prepared === "string") return prepared;
+  const story = await generateStory(opts.model, prepared.events, prepared.related, prepared.privateText, undefined, voice, prepared.extra);
+  return finishCluster(prepared, story, opts, now);
+}
+
+export const clusterKeyFor = (eventIds: string[]) => sha256([...eventIds].sort().join("|"));
+
+/**
+ * Everything about a story except the writing: skips work already done or covered by a
+ * teammate's story, and works out ownership, rules and what the writer is shown. Run again
+ * when a batched draft comes back, so a story is decided on current settings, not on those
+ * from when it was sent.
+ */
+export async function prepareCluster(cluster: EventWithSource[], partition: string, names: Map<string, string>, voice: Voice, theme?: string) {
   const eventIds = cluster.map((e) => e.id).sort();
-  const clusterKey = sha256(eventIds.join("|"));
+  const clusterKey = clusterKeyFor(eventIds);
   const existing = await db.suggestion.findUnique({ where: { clusterKey } });
   if (existing) {
     await db.sourceEvent.updateMany({ where: { id: { in: eventIds } }, data: { status: "CLUSTERED" } });
-    return "rejected";
+    return "rejected" as const;
   }
 
   // The same email conversation can arrive from several people's mailboxes.
@@ -393,7 +447,7 @@ async function processCluster(
   const coverage = await mailCoverage(cluster);
   if (nothingNew(cluster, coverage)) {
     await skipCovered(cluster, coverage);
-    return "covered";
+    return "covered" as const;
   }
 
   // Ownership and attribution.
@@ -436,20 +490,33 @@ async function processCluster(
   const privateText = cluster.filter(isPrivate).map((e) => `${e.title}\n${e.body}`);
   // The writer sees colleagues with their @handles, and may only @mention the ones in these records.
   const { writerNames, mentions } = await storyPeople(contributorIds);
-  const story = await generateStory(
-    opts.model,
-    cluster.map((e) => {
-      const ev = toModelEvent(e, new Map([...names, ...writerNames]));
-      const note = coverageNote(e.id, coverage);
-      return note ? { ...ev, body: `${note}\n\n${ev.body}` } : ev;
-    }),
+  const events = cluster.map((e) => {
+    const ev = toModelEvent(e, new Map([...names, ...writerNames]));
+    const note = coverageNote(e.id, coverage);
+    return note ? { ...ev, body: `${note}\n\n${ev.body}` } : ev;
+  });
+  return {
+    cluster,
+    partition,
+    eventIds,
+    clusterKey,
+    events,
     related,
     privateText,
-    undefined,
     voice,
-    { theme, rules, detail, people: mentions },
-  );
+    extra: { theme, rules, detail, people: mentions },
+    ownerId,
+    origin,
+    contributorIds,
+    sourceLabel,
+  };
+}
 
+export type Prepared = Exclude<Awaited<ReturnType<typeof prepareCluster>>, string>;
+
+/** Decides what happens to a written story and stores it. */
+export async function finishCluster(prepared: Prepared, story: Awaited<ReturnType<typeof generateStory>>, opts: Pick<PipelineOptions, "model" | "isDemo">, now: Date): Promise<Outcome> {
+  const { cluster, partition, eventIds, clusterKey, related, ownerId, origin, contributorIds, sourceLabel } = prepared;
   const owner = ownerId ? await db.user.findUnique({ where: { id: ownerId } }) : null;
   const sources = [...new Map(cluster.map((e) => [e.source.id, e.source])).values()];
   const assessment = { relevance: story.relevance, grounding: story.grounding, sensitivity: story.sensitivity, ruleFlags: story.ruleFlags };

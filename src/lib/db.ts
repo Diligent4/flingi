@@ -25,6 +25,7 @@ export const TENANT_MODELS = new Set([
   "Setting",
   "RunStatus",
   "AiUsage",
+  "StoryJob",
 ]);
 
 const WHERE_OPS = new Set([

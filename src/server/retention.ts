@@ -17,6 +17,9 @@ export async function purgeExpiredSourceContent(now = new Date()) {
     },
   });
   await db.webhookDelivery.deleteMany({ where: { receivedAt: { lt: cutoff } } });
+  // Remembered mail themes are rewritten every day while their mail is waiting; one that hasn't
+  // been touched for two days has nothing waiting behind it.
+  await db.setting.deleteMany({ where: { key: { startsWith: "pipeline.mailThemes." }, updatedAt: { lt: new Date(now.getTime() - 2 * 24 * 3600 * 1000) } } });
   // Black Box outbox: receipts, refused copies and copies a vault never accepted don't outlive the same window.
   await db.vaultDelivery.deleteMany({ where: { createdAt: { lt: cutoff }, user: { workspaceId: await requireWorkspaceId("Black Box retention") } } });
   return res.count;

@@ -5,14 +5,33 @@ import { modelCostUsd } from "@/server/ai/anthropic";
 
 export type UsageKind = "update" | "compose";
 
-/** Stores what a run or a drafted post spent, one row per model. Never throws: cost tracking mustn't break the work. */
-export async function recordUsage(kind: UsageKind, usage: ModelUsage, userId: string | null = null) {
-  const rows = Object.entries(usage).filter(([, u]) => u.calls > 0);
+const EMPTY = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
+
+/**
+ * Stores what a run or a drafted post spent, one row per model. Batch usage is added to the same
+ * row and priced at the batch discount. Never throws: cost tracking mustn't break the work.
+ */
+export async function recordUsage(kind: UsageKind, usage: ModelUsage, userId: string | null = null, batchUsage: ModelUsage = {}) {
+  const models = [...new Set([...Object.keys(usage), ...Object.keys(batchUsage)])];
+  const rows = models
+    .map((model) => {
+      const direct = usage[model] ?? EMPTY;
+      const batch = batchUsage[model] ?? EMPTY;
+      const sum = {
+        calls: direct.calls + batch.calls,
+        input: direct.input + batch.input,
+        output: direct.output + batch.output,
+        cacheRead: direct.cacheRead + batch.cacheRead,
+        cacheWrite: direct.cacheWrite + batch.cacheWrite,
+      };
+      return { model, sum, estimatedUsd: modelCostUsd(model, direct, batch) };
+    })
+    .filter((r) => r.sum.calls > 0);
   if (rows.length === 0) return;
   const createdAt = new Date(); // the same for every row of one run, which groups them back together
   try {
     await db.aiUsage.createMany({
-      data: rows.map(([model, u]) => ({ kind, model, userId, createdAt, ...u, estimatedUsd: modelCostUsd(model, u) })),
+      data: rows.map(({ model, sum, estimatedUsd }) => ({ kind, model, userId, createdAt, ...sum, estimatedUsd })),
     });
   } catch (err) {
     console.error("recordUsage", err);

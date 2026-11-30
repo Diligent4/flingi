@@ -6,6 +6,7 @@ import { discoverSlackChannels, slackToken } from "./connectors/slack";
 import { resolveGithubRepos } from "./connectors/github";
 import { syncAllSources } from "./connectors";
 import { runPipeline } from "./pipeline/process";
+import { advanceStoryJobs } from "./pipeline/batch";
 import { runDueJobs } from "./publishing";
 import { sendDigestPings } from "./digest-pings";
 import { purgeExpiredSourceContent } from "./retention";
@@ -31,9 +32,41 @@ export async function runAllWorkspaces(opts: { budgetMs?: number; log?: (msg: st
   });
 }
 
-/** Publishes due suggestions in every workspace. */
-export async function publishAllWorkspaces() {
-  return forEachWorkspace(() => runDueJobs());
+/**
+ * Finishes stories whose batch is back (see pipeline/batch.ts), within its own short budget,
+ * then publishes due suggestions, in every workspace.
+ */
+export async function publishAllWorkspaces(opts: { storiesBudgetMs?: number } = {}) {
+  const deadline = Date.now() + (opts.storiesBudgetMs ?? 45_000);
+  return forEachWorkspace(async () => {
+    const stories = await finishBatchedStories(deadline);
+    const report: Record<string, unknown> = { stories, published: await runDueJobs() };
+    // Stories finished here can share before the next update would ping their owners (the review
+    // window is 3 hours, updates are 3 hours apart, and the last one is mid-afternoon): ping now.
+    const finished = stories && "finished" in stories ? stories.scheduled + stories.needsApproval : 0;
+    if (finished > 0 && (await usesEnvCredentials()) && slackToken()) {
+      try {
+        report.digestPings = await sendDigestPings({ deadline: Date.now() + 20_000 });
+      } catch (err) {
+        report.digestPings = { error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    return report;
+  });
+}
+
+/** Collects batch results with the configured model, recording what they cost. A problem never stops publishing. */
+async function finishBatchedStories(deadline: number) {
+  const model = getStoryModel();
+  if (!model || model.name === "recorded" || Date.now() > deadline) return null;
+  try {
+    return await advanceStoryJobs({ model, deadline });
+  } catch (err) {
+    console.error("finishBatchedStories", err);
+    return { error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (model instanceof AnthropicStoryModel) await recordUsage("update", model.usage, null, model.batchUsage);
+  }
 }
 
 /**
@@ -65,12 +98,13 @@ export async function runScheduled(opts: { budgetMs?: number; log?: (msg: string
   try {
     const result = await runSteps(opts, report);
     const p = result.pipeline as { needsApproval?: number; scheduled?: number; published?: number } | undefined;
+    const b = result.batches as { needsApproval?: number; scheduled?: number; published?: number } | undefined;
     const due = (result.published as Array<{ outcome: string }> | undefined) ?? [];
     await finishRun(
       result,
       updateSummary({
-        posted: (p?.published ?? 0) + due.filter((j) => j.outcome === "published").length,
-        waiting: (p?.needsApproval ?? 0) + (p?.scheduled ?? 0),
+        posted: (p?.published ?? 0) + (b?.published ?? 0) + due.filter((j) => j.outcome === "published").length,
+        waiting: (p?.needsApproval ?? 0) + (p?.scheduled ?? 0) + (b?.needsApproval ?? 0) + (b?.scheduled ?? 0),
       }),
     );
     return result;
@@ -81,7 +115,7 @@ export async function runScheduled(opts: { budgetMs?: number; log?: (msg: string
 }
 
 async function runSteps(
-  opts: { budgetMs?: number; log?: (msg: string) => void },
+  opts: { budgetMs?: number; log?: (msg: string) => void; startedById?: string | null },
   progress: (phase: string, value: number, message?: string) => Promise<void>,
 ) {
   const started = Date.now();
@@ -139,17 +173,32 @@ async function runSteps(
   const model = getStoryModel();
   if (model && model.name !== "recorded") {
     try {
-      report.pipeline = await runPipeline({ model, deadline, onProgress: (phase, value, message) => progress(phase, 0.4 + 0.55 * value, message) });
+      // Stories written through the Batch API that are back since the last run finish first.
+      // A problem there is reported, never a reason to skip this run's own stories.
+      try {
+        const batches = await advanceStoryJobs({ model, deadline: Math.min(deadline, Date.now() + 60_000) });
+        if (batches) report.batches = batches;
+      } catch (err) {
+        report.batches = { error: err instanceof Error ? err.message : String(err) };
+      }
+      // A scheduled run nobody is watching sends its stories off to be written at half price;
+      // an update someone started writes them while they wait.
+      report.pipeline = await runPipeline({
+        model,
+        deadline,
+        batch: !opts.startedById,
+        onProgress: (phase, value, message) => progress(phase, 0.4 + 0.55 * value, message),
+      });
     } finally {
       // Recorded even when the run fails part-way: the tokens were spent either way.
-      if (model instanceof AnthropicStoryModel) await recordUsage("update", model.usage);
+      if (model instanceof AnthropicStoryModel) await recordUsage("update", model.usage, null, model.batchUsage);
     }
   } else {
     report.pipeline = { skipped: "ANTHROPIC_API_KEY is not set" };
   }
   log(`pipeline: ${JSON.stringify(report.pipeline)}`);
   if (model instanceof AnthropicStoryModel) {
-    const claude = { usage: model.usage, estimatedUsd: estimateCostUsd(model.usage) };
+    const claude = { usage: model.usage, batchUsage: model.batchUsage, estimatedUsd: estimateCostUsd(model.usage, model.batchUsage) };
     report.claude = claude;
     log(`claude: about ${claude.estimatedUsd} USD ${JSON.stringify(model.usage)}`);
   }
