@@ -59,17 +59,21 @@ type Work = { partition: string; cluster: EventWithSource[]; theme?: string };
 export async function queueStories(model: BatchStoryModel, work: Work[], names: Map<string, string>, voice: Voice, report: PipelineReport): Promise<Work[]> {
   const steps: BatchStep[] = [];
   const queued: Array<{ job: StoryJob; work: Work }> = [];
-  // Mail held back for a story in this same batch. If the batch can't be sent, it's written directly
-  // with that story, which then covers it as usual.
+  // Mail held back only for stories in this same batch. If the batch can't be sent, it's written
+  // directly after them, and they cover it as usual. Mail that also shares a thread with a story
+  // from an earlier batch, still out, keeps waiting for that one.
   const heldForThisBatch: Work[] = [];
   const thisBatch = new Set<string>();
   for (const w of work) {
     // Mail already out in another story waits for it, so that story covers what they share
     // (shared-mail.ts), as it would if they were written one after the other.
     const messageIds = w.cluster.flatMap((e) => e.messageIds);
-    if (messageIds.length && (await db.sourceEvent.count({ where: { status: "WRITING", messageIds: { hasSome: messageIds } } }))) {
+    const outWith = messageIds.length
+      ? await db.sourceEvent.findMany({ where: { status: "WRITING", messageIds: { hasSome: messageIds } }, select: { id: true } })
+      : [];
+    if (outWith.length) {
       report.waiting = (report.waiting ?? 0) + w.cluster.length;
-      if (messageIds.some((m) => thisBatch.has(m))) heldForThisBatch.push(w);
+      if (outWith.every((e) => thisBatch.has(e.id))) heldForThisBatch.push(w);
       continue;
     }
     try {
@@ -90,7 +94,7 @@ export async function queueStories(model: BatchStoryModel, work: Work[], names: 
       });
       steps.push({ customId: stepId(job.id, "write"), kind: "write", req: storyRequest(prepared.events, prepared.related, undefined, voice, prepared.extra) });
       queued.push({ job, work: w });
-      messageIds.forEach((m) => thisBatch.add(m));
+      prepared.eventIds.forEach((id) => thisBatch.add(id));
     } catch (err) {
       if (err instanceof ModelAccountError) throw err;
       await markFailed(w.cluster, err);

@@ -324,6 +324,52 @@ describe("the same email in two mailboxes, written through the Batch API", () =>
   });
 });
 
+describe("mail that shares threads with stories from two batches", () => {
+  const thread = (owner: string, id: string, hoursAgo: number): NormalizedEvent => ({
+    provider: "GMAIL",
+    externalId: `gmail:${owner}:${id}`,
+    kind: "gmail.thread",
+    occurredAt: new Date(Date.now() - hoursAgo * 3600_000),
+    title: `Thread ${id}`,
+    body: `Message ${id}`,
+    url: null,
+    actors: [],
+    entityRefs: [],
+    messageIds: [`${id}@x`],
+    payload: {},
+  });
+
+  it("keeps waiting for the earlier story when this batch can't be sent", async () => {
+    const alice = await makeUser({ name: "Alice" });
+    const bob = await makeUser({ name: "Bob" });
+    const aliceMail = await makeSource({ provider: "GMAIL", ownerId: alice.id });
+    const bobMail = await makeSource({ provider: "GMAIL", ownerId: bob.id });
+    const opts: { failSubmit?: boolean } = {};
+    const { model, calls } = batchingModel(opts);
+    // Each person's mail is one theme.
+    const themed: BatchStoryModel = {
+      ...model,
+      groupThemes: async (evs) => ({ themes: [{ eventIds: evs.map((e) => e.id), theme: "Kestrel", ready: true, reason: "" }] }),
+    };
+
+    // Alice's thread A goes out in a first batch.
+    await ingestEvents(aliceMail, [thread("alice", "A", 5)]);
+    expect(await runPipeline({ model: themed, settleMinutes: 0, batch: true })).toMatchObject({ queued: 1 });
+
+    // Next run: Alice's thread B, and Bob's theme with his copies of both A and B. The batch fails.
+    // Alice's is older, so it's queued first and Bob's theme overlaps this batch as well as the first.
+    await ingestEvents(aliceMail, [thread("alice", "B", 4.5)]);
+    await ingestEvents(bobMail, [thread("bob", "A", 4), thread("bob", "B", 2)]);
+    opts.failSubmit = true;
+    await runPipeline({ model: themed, settleMinutes: 0, batch: true });
+
+    // Alice's B is written directly; Bob's theme still waits for the story about A.
+    expect(calls.directWrite).toBe(1);
+    const bobs = await db.sourceEvent.findMany({ where: { externalId: { startsWith: "gmail:bob:" } } });
+    expect(bobs.map((e) => e.status)).toEqual(["PENDING", "PENDING"]);
+  });
+});
+
 describe("the Claude batch requests", () => {
   const events: ModelEvent[] = [
     { id: "e1", externalId: "x", provider: "GitHub", kind: "github.pull_request", occurredAt: new Date().toISOString(), title: "PR #1", body: "A long diff…", people: [], entityRefs: [], url: null },
