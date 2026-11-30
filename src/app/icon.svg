@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <clipPath id="flingi-d">
+      <path d="M4 2H14A14 14 0 0 1 14 30H4Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#flingi-d)" style="isolation:isolate">
+    <circle cx="8.25" cy="8.913" r="13" fill="#ffd23f" style="mix-blend-mode:multiply"/>
+    <circle cx="23" cy="16" r="13" fill="#ff5ca7" style="mix-blend-mode:multiply"/>
+    <circle cx="8.25" cy="23.087" r="13" fill="#63c7ff" style="mix-blend-mode:multiply"/>
+  </g>
+  <path d="M11.25 21.562A13 13 0 0 0 19.148 16A13 13 0 0 0 11.25 10.438A13 13 0 0 0 11.25 21.562Z" fill="#121212"/>
+</svg>

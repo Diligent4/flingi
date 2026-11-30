@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "bash scripts/vercel-build.sh",
+  "crons": [
+    {
+      "path": "/api/cron/sync",
+      "schedule": "0 6-15/3 * * 0-4"
+    },
+    {
+      "path": "/api/cron/publish",
+      "schedule": "*/15 5-17 * * 0-4"
+    }
+  ],
+  "regions": [
+    "fra1"
+  ]
+}

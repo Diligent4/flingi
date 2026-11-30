@@ -1,0 +1,746 @@
+// Pulse data model.
+//
+// Privacy boundary: SourceEvent holds private source content and is never read
+// by feed queries. A Post carries its own copied, approved text plus
+// PostEvidence rows that contain only display-safe labels and links.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  MEMBER
+  ADMIN
+}
+
+enum Provider {
+  GITHUB
+  SLACK
+  READAI
+  GMAIL
+  HUBSPOT
+  LINEAR
+  JIRA
+  GCAL
+  MANUAL
+}
+
+/// Publishing policies, ordered from least to most restrictive.
+enum PublishPolicy {
+  IMMEDIATE
+  REVIEW_WINDOW
+  MANUAL
+  EXCLUDED
+}
+
+enum SourceVisibility {
+  PUBLIC // public repository or channel: links are safe for everyone
+  COMPANY // visible to everyone in the company
+  RESTRICTED // visible to a subset (CRM, private repo): no links in posts
+  PRIVATE // personal (mailbox, own meetings): no links in posts
+}
+
+enum ConnectionStatus {
+  ACTIVE
+  ERROR
+  REVOKED
+}
+
+enum EventStatus {
+  PENDING
+  IGNORED
+  CLUSTERED
+  FAILED
+}
+
+enum SuggestionStatus {
+  SCHEDULED // private, will auto-publish at publishAt
+  NEEDS_APPROVAL // private, waits for explicit approval
+  PUBLISHED
+  PRIVATE // owner chose to keep it private
+  REJECTED // pipeline decided not to share (kept for audit/dedupe)
+}
+
+enum Sensitivity {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum JobStatus {
+  SCHEDULED
+  DONE
+  CANCELED
+}
+
+/// One customer company. Everything a company owns carries its workspaceId, and every query is scoped to the
+/// signed-in person's workspace by the client in src/lib/db.ts.
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  /// Connectors configured by environment variables (SLACK_BOT_TOKEN, GITHUB_TOKEN, HUBSPOT_TOKEN, ADMIN_EMAILS,
+  /// ALLOWED_EMAIL_DOMAINS) belong to this workspace. Other workspaces bring their own.
+  usesEnvCredentials Boolean @default(false)
+  isDemo    Boolean  @default(false)
+  domains   WorkspaceDomain[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Email domains whose people belong to a workspace. A domain belongs to at most one workspace.
+model WorkspaceDomain {
+  domain      String    @id
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId])
+}
+
+model Team {
+  id          String           @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  name        String
+  slug        String
+  memberships TeamMembership[]
+  createdAt   DateTime         @default(now())
+
+  @@unique([workspaceId, slug])
+}
+
+model TeamMembership {
+  userId String
+  teamId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team   Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@id([userId, teamId])
+}
+
+model User {
+  id          String  @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  email       String  @unique
+  name        String
+  title       String?
+  avatarUrl   String?
+  /// Where avatarUrl came from: GOOGLE_DIRECTORY, SLACK or GOOGLE_SIGNIN (see src/lib/avatars.ts).
+  avatarSource String?
+  avatarHue   Int     @default(30)
+  role        Role    @default(MEMBER)
+  isDemo      Boolean @default(false)
+  /// First sign-in. People provisioned from a directory are not auto-shared until they activate.
+  activatedAt DateTime?
+  /// Finished the first-login welcome. Until then, nothing about them is shared automatically.
+  welcomedAt  DateTime?
+  /// Last opened their notifications. Reactions, replies and mentions after this are unread.
+  notificationsSeenAt DateTime?
+  /// Gets a Slack message when new suggestions land in their digest.
+  digestPings    Boolean   @default(true)
+  /// Newest suggestion the last digest ping covered. Pending suggestions created after it are news.
+  digestPingedAt DateTime?
+
+  // Publishing preferences. More restrictive settings always win.
+  autoPublish           Boolean    @default(true)
+  autoPublishDisabledOn Provider[] @default([])
+  /** How much detail stories may take from this person's private sources (mail, meetings, CRM): "light" | "balanced" | "full". */
+  privateDetail String @default("balanced")
+  /** This person's own rules for stories about their work, e.g. "Never mention Acme Ventures". */
+  storyRules    String[] @default([])
+
+  memberships   TeamMembership[]
+  identities    ProviderIdentity[]
+  connections   Connection[]
+  suggestions   Suggestion[]       @relation("SuggestionOwner")
+  posts         Post[]             @relation("PostAuthor")
+  contributions PostContributor[]
+  comments      Comment[]
+  reactions     Reaction[]
+  postViews     PostView[]
+  mentions      CommentMention[]
+  postMentions  PostMention[]
+  creditsFor    CreditSuggestion[] @relation("CreditFor")
+  creditsMade   CreditSuggestion[] @relation("CreditBy")
+  commentReactions CommentReaction[]
+  stewardOf     Source[]           @relation("SourceSteward")
+  auditEvents   AuditEvent[]
+  blackBox      BlackBoxArchive?
+  /// Set when an administrator lets this person keep a Black Box. Administrators are always allowed.
+  blackBoxGrantedAt   DateTime?
+  blackBoxGrantedById String?
+  vaultDeliveries VaultDelivery[]
+  ambientTokens  AmbientToken[]
+  ambientDevices AmbientDevice[]
+  blackBoxBackfill BlackBoxBackfill?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([workspaceId])
+}
+
+/// Maps a provider account (GitHub login, Slack user id, email) to a Pulse user.
+model ProviderIdentity {
+  id         String   @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  provider   Provider
+  externalId String
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, provider, externalId])
+  @@index([userId])
+}
+
+/// An authenticated link to a provider. Org-level connections have no user.
+model Connection {
+  id              String           @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  provider        Provider
+  userId          String?
+  user            User?            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status          ConnectionStatus @default(ACTIVE)
+  label           String
+  accessTokenEnc  String?
+  refreshTokenEnc String?
+  tokenExpiresAt  DateTime?
+  scopes          String[]         @default([])
+  webhookSecret   String?          @unique
+  lastSyncedAt    DateTime?
+  lastError       String?
+  isDemo          Boolean          @default(false)
+  sources         Source[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([provider, userId])
+  @@index([workspaceId])
+}
+
+/// A specific repository, channel, mailbox label, meeting feed or CRM pipeline.
+model Source {
+  id           String           @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  connectionId String
+  connection   Connection       @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  provider     Provider
+  externalId   String
+  name         String
+  url          String?
+  /// Administrator/owner-set ceiling. New org sources start at MANUAL.
+  policy       PublishPolicy    @default(MANUAL)
+  visibility   SourceVisibility
+  /// "public", "company" or "user:<id>". Events from different user domains are never merged.
+  accessDomain String
+  stewardId    String?
+  steward      User?            @relation("SourceSteward", fields: [stewardId], references: [id], onDelete: SetNull)
+  syncCursor   Json?
+  enabled      Boolean          @default(true)
+  /// Black Box only: records are still read and sent to opted-in vaults, but never become stories.
+  archiveOnly  Boolean          @default(false)
+  /// Personal sources: also keep raw copies in the owner's Black Box. Off sends nothing from this source to any vault.
+  blackBox     Boolean          @default(true)
+  events       SourceEvent[]
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@unique([connectionId, externalId])
+  @@index([workspaceId])
+}
+
+/// Normalised, private source record. Never exposed through the feed.
+model SourceEvent {
+  id           String      @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  sourceId     String
+  source       Source      @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  provider     Provider
+  /// Stable id at the provider (e.g. "acme/relay#pr/412"). Ingestion is idempotent on it.
+  externalId   String
+  kind         String
+  occurredAt   DateTime
+  title        String
+  body         String
+  url          String?
+  actorIds     String[]    @default([]) // Pulse user ids involved
+  ownerId      String? // employee the event belongs to, for user-domain sources
+  entityRefs   String[]    @default([]) // verified identifiers, e.g. "customer:domain:kestrel.io"
+  /// Email Message-ID headers in this record. The same in every recipient's mailbox, so they show when two people's mail is the same conversation.
+  messageIds   String[]    @default([])
+  /// Set when this record was skipped because a teammate's story already covers all of it. Cleared, and the record re-queued, if that story is kept private.
+  coveredBySuggestionId String?
+  payload      Json?
+  accessDomain String
+  contentHash  String
+  status       EventStatus @default(PENDING)
+  relevance    Float?
+  relevanceNote String?
+  attempts     Int         @default(0)
+  lastError    String?
+  evidence     SuggestionEvidence[]
+  postEvidence PostEvidence[]
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  @@unique([workspaceId, provider, externalId])
+  @@index([workspaceId, status, occurredAt])
+  @@index([ownerId])
+  @@index([messageIds], type: Gin)
+  @@index([coveredBySuggestionId])
+}
+
+/// Dedupe table for webhook deliveries (GitHub X-GitHub-Delivery etc).
+model WebhookDelivery {
+  id         String   @id @default(cuid())
+  provider   Provider
+  deliveryId String
+  receivedAt DateTime @default(now())
+
+  @@unique([provider, deliveryId])
+}
+
+/// A generated story candidate. Private to its owner until published.
+model Suggestion {
+  id           String           @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  /// Sorted evidence event ids hashed; prevents duplicate stories from retries.
+  clusterKey   String           @unique
+  ownerId      String?
+  owner        User?            @relation("SuggestionOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  origin       String // "system" | "employee" | "manual"
+  status       SuggestionStatus
+  revision     Int              @default(1)
+
+  headline     String
+  summary      String
+  body         String
+  whyItMatters String?
+  visual       Json?
+  topics       String[]         @default([])
+  contributorIds String[]       @default([])
+  sourceLabel  String
+
+  relevance    Float
+  grounding    Float
+  sensitivity  Sensitivity
+  sensitivityNotes String[]     @default([])
+  /// Deterministic sensitive-content rule hits; re-evaluated at publish time.
+  ruleFlags    String[]         @default([])
+
+  /// Policy before employee preferences; lets us restore scheduling if prefs change back.
+  basePolicy   PublishPolicy
+  policy       PublishPolicy
+  approvalReason String?
+  publishAt    DateTime?
+
+  isDemo       Boolean          @default(false)
+  evidence     SuggestionEvidence[]
+  jobs         PublishJob[]
+  post         Post?
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@index([ownerId, status])
+  @@index([workspaceId, status])
+}
+
+model SuggestionEvidence {
+  id            String      @id @default(cuid())
+  suggestionId  String
+  suggestion    Suggestion  @relation(fields: [suggestionId], references: [id], onDelete: Cascade)
+  sourceEventId String
+  sourceEvent   SourceEvent @relation(fields: [sourceEventId], references: [id], onDelete: Cascade)
+
+  @@unique([suggestionId, sourceEventId])
+}
+
+/// Durable publication job. Only the job matching the suggestion's current
+/// revision can publish; edits and cancellations supersede it.
+model PublishJob {
+  id           String     @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  suggestionId String
+  suggestion   Suggestion @relation(fields: [suggestionId], references: [id], onDelete: Cascade)
+  revision     Int
+  runAt        DateTime
+  status       JobStatus  @default(SCHEDULED)
+  attempts     Int        @default(0)
+  outcome      String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([suggestionId, revision])
+  @@index([workspaceId, status, runAt])
+}
+
+model Post {
+  id           String     @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  suggestionId String?    @unique
+  suggestion   Suggestion? @relation(fields: [suggestionId], references: [id], onDelete: SetNull)
+  authorId     String?
+  author       User?      @relation("PostAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  origin       String
+  sourceLabel  String
+  headline     String
+  summary      String
+  body         String
+  whyItMatters String?
+  visual       Json?
+  topics       String[]   @default([])
+  publishedAt  DateTime   @default(now())
+  isDemo       Boolean    @default(false)
+  /// Set when an administrator hides the post. Hidden posts leave the feed but are kept, so the action can be undone.
+  hiddenAt     DateTime?
+  hiddenById   String?
+
+  evidence     PostEvidence[]
+  contributors PostContributor[]
+  comments     Comment[]
+  reactions    Reaction[]
+  views        PostView[]
+  mentions     PostMention[]
+  credits      CreditSuggestion[]
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@index([workspaceId, publishedAt])
+  @@index([workspaceId, hiddenAt, publishedAt])
+}
+
+/// Display-safe reference. url is only set for PUBLIC/COMPANY sources.
+model PostEvidence {
+  id       String   @id @default(cuid())
+  postId   String
+  post     Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  provider Provider
+  label    String
+  url      String?
+  occurredAt DateTime
+  /// The record this came from. Cleared when retention deletes the record.
+  sourceEventId String?
+  sourceEvent   SourceEvent? @relation(fields: [sourceEventId], references: [id], onDelete: SetNull)
+  /// For a personal record (mail, meetings, calendar): whose it is. Only they see its real title and link.
+  ownerId  String?
+
+  @@index([postId])
+}
+
+model PostContributor {
+  postId String
+  userId String
+  post   Post   @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([postId, userId])
+}
+
+model Comment {
+  id        String   @id @default(cuid())
+  postId    String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  body      String
+  editedAt  DateTime?
+  createdAt DateTime @default(now())
+  mentions  CommentMention[]
+  reactions CommentReaction[]
+
+  @@index([postId, createdAt])
+}
+
+/// A reaction on a reply: one of each emoji per person per comment, like reactions on posts.
+model CommentReaction {
+  commentId String
+  userId    String
+  emoji     String
+  comment   Comment  @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([commentId, userId, emoji])
+}
+
+enum CreditStatus {
+  PENDING
+  ACCEPTED
+  DECLINED
+}
+
+/// "They worked on this too": a reader suggests crediting someone a post left out. The post's author confirms
+/// (or, for a post Flingi wrote on its own, its reviewer or an administrator); accepting adds them as a contributor.
+model CreditSuggestion {
+  id            String       @id @default(cuid())
+  postId        String
+  post          Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User         @relation("CreditFor", fields: [userId], references: [id], onDelete: Cascade)
+  suggestedById String
+  suggestedBy   User         @relation("CreditBy", fields: [suggestedById], references: [id], onDelete: Cascade)
+  status        CreditStatus @default(PENDING)
+  decidedById   String?
+  decidedAt     DateTime?
+  createdAt     DateTime     @default(now())
+
+  @@unique([postId, userId])
+  @@index([userId, decidedAt])
+}
+
+/// Someone @mentioned in a post's text, resolved when it was published. They're told in their notifications.
+model PostMention {
+  postId    String
+  userId    String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([postId, userId])
+  @@index([userId, createdAt])
+}
+
+/// Someone @mentioned in a comment, resolved when it was written or edited. Hangs off the comment, so deleting the
+/// comment drops the mention. createdAt is when they were first mentioned in it: an edit doesn't notify them again.
+model CommentMention {
+  commentId String
+  userId    String
+  comment   Comment  @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([commentId, userId])
+  @@index([userId, createdAt])
+}
+
+model Reaction {
+  postId    String
+  userId    String
+  emoji     String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([postId, userId, emoji])
+}
+
+/// When a person last saw a post: it was on their screen long enough to read, or they reacted or replied.
+/// Replies from others after this time bring the post back to the top of their feed.
+model PostView {
+  userId String
+  postId String
+  seenAt DateTime @default(now())
+  user   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post   Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([userId, postId])
+  @@index([postId])
+}
+
+/// Claude usage, one row per model per run or per drafted post, for the cost view in Settings.
+model AiUsage {
+  id          String   @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String   @default("")
+  createdAt   DateTime @default(now())
+  /// What spent it: "update" (a scheduled or manual update) or "compose" (drafting a post).
+  kind        String
+  model       String
+  calls       Int
+  input       Int
+  output      Int
+  cacheRead   Int
+  cacheWrite  Int
+  /// Estimated at the prices in src/server/ai/anthropic.ts when it was recorded.
+  estimatedUsd Float
+  userId      String?
+
+  @@index([workspaceId, createdAt])
+}
+
+model AuditEvent {
+  id           String   @id @default(cuid())
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  actorId      String?
+  actor        User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action       String
+  suggestionId String?
+  postId       String?
+  data         Json?
+  createdAt    DateTime @default(now())
+
+  @@index([suggestionId])
+  @@index([postId])
+  @@index([workspaceId, createdAt])
+}
+
+/// Lease that keeps overlapping cron invocations from processing the same events.
+model PipelineLease {
+  name        String   @id
+  holder      String
+  lockedUntil DateTime
+}
+
+/// Progress of the most recent scheduled or manual run, shown in the app.
+model RunStatus {
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  name        String
+  state       String // "running" | "done" | "failed"
+  phase       String?
+  progress    Float     @default(0)
+  message     String?
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  startedById String?
+  report      Json?
+  updatedAt   DateTime  @updatedAt
+
+  @@id([workspaceId, name])
+}
+
+/// Workspace-wide settings edited by administrators (for example the house voice).
+model Setting {
+  /// Stamped by the scoped client in src/lib/db.ts; a check constraint rejects the empty default.
+  workspaceId String @default("")
+  key         String
+  value       Json
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@id([workspaceId, key])
+}
+
+/// A person's own Black Box vault. Raw copies of records from their sources are
+/// sent there, separately from the feed. Flingi only ever writes to it and never reads it back.
+model BlackBoxArchive {
+  id                String     @id @default(cuid())
+  userId            String     @unique
+  user              User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  enabled           Boolean    @default(false)
+  /// Base URL of the person's Black Box ingest endpoint, e.g. https://vault.example.com
+  endpoint          String?
+  tokenEnc          String?
+  /// Also archive company-source records this person takes part in (not only their own connections).
+  includeTeam       Boolean    @default(true)
+  /// Providers never sent to the vault. Empty means every channel, including ones added later.
+  excludedProviders Provider[] @default([])
+  deliveredCount    Int        @default(0)
+  lastDeliveredAt   DateTime?
+  lastError         String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+}
+
+enum VaultDeliveryStatus {
+  PENDING
+  SENT
+  REJECTED
+}
+
+/// Outbox for Black Box envelopes. The raw payload is held only until the vault accepts it.
+model VaultDelivery {
+  id            String              @id @default(cuid())
+  userId        String
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourceEventId String?
+  sourceRef     String
+  payloadSha256 String
+  envelope      Json
+  payload       Bytes?
+  status        VaultDeliveryStatus @default(PENDING)
+  attempts      Int                 @default(0)
+  lastError     String?
+  evidenceId    String?
+  createdAt     DateTime            @default(now())
+  sentAt        DateTime?
+
+  @@unique([userId, sourceRef, payloadSha256])
+  @@index([userId, status, createdAt])
+}
+
+/// A pairing token for the Diligent4 Ambient desktop agent. Shown once; only its sha256 is kept.
+/// The computer's Black Box sweep sends it with each status ping (POST /api/ambient/ping). Flingi never calls the vault.
+model AmbientToken {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  @@index([userId])
+}
+
+/// One computer running Diligent4 Ambient, as its latest ping described it. Metadata only, never content.
+model AmbientDevice {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The agent's own id for the computer.
+  deviceId     String
+  name         String?
+  agentVersion String?
+  vaultHost    String?
+  firstSeenAt  DateTime  @default(now())
+  lastPingAt   DateTime
+  /// Capture time of the newest bundle the vault has accepted from this computer (never moves backwards).
+  lastBundleAt DateTime?
+  bundlesTotal Int       @default(0)
+  bytesTotal   BigInt    @default(0)
+  /// From the latest ping.
+  outbox       Int       @default(0)
+  errors       Int       @default(0)
+  lastError    String?
+
+  @@unique([userId, deviceId])
+}
+
+/// A person's Black Box backfill ("fill in the last N days"): re-reads their Black Box sources over past days for
+/// the vaults only, one (day, source) at a time from the cron runner. One row per person, reused by each new run;
+/// the audit log keeps the history.
+model BlackBoxBackfill {
+  id             String    @id @default(cuid())
+  userId         String    @unique
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// "running" | "done" | "cancelled" | "stopped" (the person's Black Box went off, or they lost access)
+  status         String
+  days           Int
+  /// Midnight UTC at the end of the newest day. Day i (0 = newest) is [windowEnd - (i+1) days, windowEnd - i days).
+  windowEnd      DateTime
+  /// Company sources too (administrators only).
+  includeCompany Boolean   @default(false)
+  sourceIds      String[]
+  /// Sources left out when it started, and why: [{ name, reason }].
+  skipped        Json      @default("[]")
+  daysDone       Int       @default(0)
+  /// Sources finished for the day being filled in.
+  doneSourceIds  String[]  @default([])
+  /// Records read over the window (each copy is queued once per vault; the outbox drops duplicates).
+  records        Int       @default(0)
+  /// Of those, records Flingi didn't have; stored already settled.
+  created        Int       @default(0)
+  /// (day, source) reads that failed or hit a read limit.
+  failed         Int       @default(0)
+  truncated      Int       @default(0)
+  lastError      String?
+  leaseUntil     DateTime?
+  startedAt      DateTime  @default(now())
+  finishedAt     DateTime?
+  updatedAt      DateTime  @updatedAt
+}
