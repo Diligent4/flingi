@@ -119,10 +119,12 @@ export async function ingestEvents(source: Source, events: NormalizedEvent[], op
       const settled = source.archiveOnly ? "Black Box only source" : existing.status === "IGNORED" && existing.relevanceNote === BACKFILL_NOTE ? BACKFILL_NOTE : null;
       const row = await db.sourceEvent.update({
         where: { id: existing.id },
-        // Changed content is re-assessed from scratch.
+        // Changed content is re-assessed from scratch, unless a story already has it: one that's written
+        // (CLUSTERED) or being written through the Batch API (WRITING, see batch.ts). That story is checked
+        // against the new content when it's finished.
         data: {
           ...data,
-          status: existing.status === "CLUSTERED" ? "CLUSTERED" : settled ? "IGNORED" : "PENDING",
+          status: existing.status === "CLUSTERED" || existing.status === "WRITING" ? existing.status : settled ? "IGNORED" : "PENDING",
           relevance: null,
           relevanceNote: settled,
           attempts: 0,

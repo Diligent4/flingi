@@ -59,12 +59,17 @@ type Work = { partition: string; cluster: EventWithSource[]; theme?: string };
 export async function queueStories(model: BatchStoryModel, work: Work[], names: Map<string, string>, voice: Voice, report: PipelineReport): Promise<Work[]> {
   const steps: BatchStep[] = [];
   const queued: Array<{ job: StoryJob; work: Work }> = [];
+  // Mail held back for a story in this same batch. If the batch can't be sent, it's written directly
+  // with that story, which then covers it as usual.
+  const heldForThisBatch: Work[] = [];
+  const thisBatch = new Set<string>();
   for (const w of work) {
     // Mail already out in another story waits for it, so that story covers what they share
     // (shared-mail.ts), as it would if they were written one after the other.
     const messageIds = w.cluster.flatMap((e) => e.messageIds);
     if (messageIds.length && (await db.sourceEvent.count({ where: { status: "WRITING", messageIds: { hasSome: messageIds } } }))) {
       report.waiting = (report.waiting ?? 0) + w.cluster.length;
+      if (messageIds.some((m) => thisBatch.has(m))) heldForThisBatch.push(w);
       continue;
     }
     try {
@@ -85,6 +90,7 @@ export async function queueStories(model: BatchStoryModel, work: Work[], names: 
       });
       steps.push({ customId: stepId(job.id, "write"), kind: "write", req: storyRequest(prepared.events, prepared.related, undefined, voice, prepared.extra) });
       queued.push({ job, work: w });
+      messageIds.forEach((m) => thisBatch.add(m));
     } catch (err) {
       if (err instanceof ModelAccountError) throw err;
       await markFailed(w.cluster, err);
@@ -101,7 +107,10 @@ export async function queueStories(model: BatchStoryModel, work: Work[], names: 
     if (err instanceof ModelAccountError) throw err;
     console.error("queueStories: couldn't send the batch, writing directly", err);
     await giveBack(queued.map((q) => q.job));
-    return queued.map((q) => q.work);
+    report.waiting = Math.max(0, (report.waiting ?? 0) - heldForThisBatch.reduce((n, w) => n + w.cluster.length, 0)) || undefined;
+    // In the original order, so the first copy of a thread is written before the ones it covers.
+    const direct = new Set<Work>([...queued.map((q) => q.work), ...heldForThisBatch]);
+    return work.filter((w) => direct.has(w));
   }
 }
 

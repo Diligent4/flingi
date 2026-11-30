@@ -207,6 +207,20 @@ describe("collecting batches when things go wrong", () => {
     expect(calls.submitted).toBe(2);
   });
 
+  it("keeps a record that changes while its story is out with that story", async () => {
+    const { model, release } = await queuedStories(1);
+    const source = await db.source.findFirstOrThrow();
+    await ingestEvents(source, [{ ...pr(1), body: "Caches the saved cart. Now also remembers the delivery address." }]);
+    expect(await statuses()).toEqual(["WRITING"]);
+    expect(await db.storyJob.count()).toBe(1);
+
+    release();
+    await advance(model);
+    release();
+    expect(await advance(model)).toMatchObject({ finished: 1 });
+    expect(await statuses()).toEqual(["CLUSTERED"]);
+  });
+
   it("puts records marked WRITING with no story back in the queue", async () => {
     await queuedStories(1);
     await db.storyJob.deleteMany();
@@ -289,6 +303,24 @@ describe("the same email in two mailboxes, written through the Batch API", () =>
 
     expect(await runPipeline({ model: themed, settleMinutes: 0, batch: true })).toMatchObject({ covered: 1 });
     expect(calls.batchWrite + calls.directWrite).toBe(1);
+  });
+
+  it("is written once in the same run when the batch can't be sent", async () => {
+    const alice = await makeUser({ name: "Alice" });
+    const bob = await makeUser({ name: "Bob" });
+    await ingestEvents(await makeSource({ provider: "GMAIL", ownerId: alice.id }), [copy("alice", ["m1@x", "m2@x"], 3)]);
+    await ingestEvents(await makeSource({ provider: "GMAIL", ownerId: bob.id }), [copy("bob", ["m1@x", "m2@x"], 2)]);
+    const { model, calls } = batchingModel({ failSubmit: true });
+    const themed: BatchStoryModel = {
+      ...model,
+      groupThemes: async (evs) => ({ themes: evs.map((e) => ({ eventIds: [e.id], theme: e.title, ready: true, reason: "" })) }),
+    };
+
+    const report = await runPipeline({ model: themed, settleMinutes: 0, batch: true });
+    expect(report).toMatchObject({ stories: 1, covered: 1 });
+    expect(report.waiting).toBeUndefined();
+    expect(calls.directWrite).toBe(1);
+    expect(await db.sourceEvent.count({ where: { status: "PENDING" } })).toBe(0);
   });
 });
 
