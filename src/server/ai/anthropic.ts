@@ -1,7 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import type { z } from "zod";
-import type { ModelEvent, StoryModel, StoryRequest } from "./model";
+import type { BatchStep, BatchStepResult, BatchStoryModel, ModelEvent, StoryRequest } from "./model";
 import { ModelAccountError, ModelUnavailableError, type ModelUsage } from "./model";
 import {
   CLUSTER_SYSTEM,
@@ -18,6 +19,14 @@ import { setting } from "@/lib/setting";
 
 type Effort = "low" | "medium" | "high";
 type UserBlock = { text: string; cache?: boolean };
+/** Everything one structured call needs, whether it's sent now or in a batch. */
+interface Call<T extends z.ZodType> {
+  model: string;
+  schema: T;
+  system: string;
+  user: string | UserBlock[];
+  effort: Effort;
+}
 
 /**
  * Claude-backed implementation of the story model.
@@ -48,22 +57,31 @@ const PRICES: Record<string, { input: number; output: number; cacheRead: number 
   "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01 },
 };
 
-/** Estimated cost of one model's usage, in USD, unrounded. */
-export function modelCostUsd(model: string, u: ModelUsage[string]): number {
+/** The Message Batches API charges half for every token, cache reads and writes included. */
+export const BATCH_DISCOUNT = 0.5;
+
+/** Estimated cost of one model's usage, in USD, unrounded. Batch usage is priced at the batch discount. */
+export function modelCostUsd(model: string, u: ModelUsage[string], batch?: ModelUsage[string]): number {
   const p = PRICES[model] ?? PRICES["claude-opus-5-5"];
-  return (u.input * p.input + u.cacheWrite * p.input * 1.25 + u.cacheRead * p.cacheRead + u.output * p.output) / 1_000_000;
+  const cost = (x: ModelUsage[string]) => (x.input * p.input + x.cacheWrite * p.input * 1.25 + x.cacheRead * p.cacheRead + x.output * p.output) / 1_000_000;
+  return cost(u) + (batch ? cost(batch) * BATCH_DISCOUNT : 0);
 }
 
-export function estimateCostUsd(usage: ModelUsage): number {
-  const total = Object.entries(usage).reduce((sum, [model, u]) => sum + modelCostUsd(model, u), 0);
+const EMPTY: ModelUsage[string] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
+
+export function estimateCostUsd(usage: ModelUsage, batchUsage: ModelUsage = {}): number {
+  const models = new Set([...Object.keys(usage), ...Object.keys(batchUsage)]);
+  const total = [...models].reduce((sum, model) => sum + modelCostUsd(model, usage[model] ?? EMPTY, batchUsage[model]), 0);
   return Math.round(total * 100) / 100;
 }
 
-export class AnthropicStoryModel implements StoryModel {
+export class AnthropicStoryModel implements BatchStoryModel {
   readonly name: string;
   private client: Anthropic;
   private tiers: ModelTiers;
   readonly usage: ModelUsage = {};
+  /** Usage of batch results collected by this instance, priced at the batch discount. */
+  readonly batchUsage: ModelUsage = {};
 
   constructor(opts: { apiKey: string; model: string | ModelTiers; baseURL?: string; workspaceId?: string }) {
     this.tiers = typeof opts.model === "string" ? { write: opts.model, check: opts.model, read: opts.model } : opts.model;
@@ -83,13 +101,7 @@ export class AnthropicStoryModel implements StoryModel {
    * the end of a prefix worth caching: the source records, which the rewrite and the second
    * fact-check send again unchanged.
    */
-  private async structured<T extends z.ZodType>(
-    model: string,
-    schema: T,
-    system: string,
-    user: string | UserBlock[],
-    effort: Effort,
-  ): Promise<z.infer<T>> {
+  private async structured<T extends z.ZodType>({ model, schema, system, user, effort }: Call<T>): Promise<z.infer<T>> {
     const content =
       typeof user === "string"
         ? user
@@ -114,13 +126,7 @@ export class AnthropicStoryModel implements StoryModel {
       throw err;
     }
     // Counted under the model that actually answered: a refusal fallback can hand the request to another.
-    const served = response.model || model;
-    const u = (this.usage[served] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 });
-    u.calls++;
-    u.input += response.usage.input_tokens ?? 0;
-    u.output += response.usage.output_tokens ?? 0;
-    u.cacheRead += response.usage.cache_read_input_tokens ?? 0;
-    u.cacheWrite += response.usage.cache_creation_input_tokens ?? 0;
+    count(this.usage, response.model || model, response.usage);
     if (response.stop_reason === "refusal") throw new ModelUnavailableError("The model declined this request");
     if (response.stop_reason === "max_tokens") throw new ModelUnavailableError("The model response was cut off");
     if (!response.parsed_output) throw new ModelUnavailableError("The model returned output that did not match the schema");
@@ -128,36 +134,40 @@ export class AnthropicStoryModel implements StoryModel {
   }
 
   assessRelevance(events: ModelEvent[]) {
-    return this.structured(
-      this.tiers.read,
-      RelevanceWire,
-      RELEVANCE_SYSTEM,
-      `Assess each record. Return one assessment per record id.\n\n${renderEvents(events, 4000)}`,
-      "low",
-    );
+    return this.structured({
+      model: this.tiers.read,
+      schema: RelevanceWire,
+      system: RELEVANCE_SYSTEM,
+      user: `Assess each record. Return one assessment per record id.\n\n${renderEvents(events, 4000)}`,
+      effort: "low",
+    });
   }
 
   clusterEvents(events: ModelEvent[]) {
-    return this.structured(
-      this.tiers.check,
-      ClusterWire,
-      CLUSTER_SYSTEM,
-      `Group these records into stories.\n\n${renderEvents(events, 2500)}`,
-      "medium",
-    );
+    return this.structured({
+      model: this.tiers.check,
+      schema: ClusterWire,
+      system: CLUSTER_SYSTEM,
+      user: `Group these records into stories.\n\n${renderEvents(events, 2500)}`,
+      effort: "medium",
+    });
   }
 
   groupThemes(events: ModelEvent[], now: Date) {
-    return this.structured(
-      this.tiers.check,
-      ThemeWire,
-      THEME_SYSTEM,
-      `Today is ${now.toISOString().slice(0, 10)}. Group these email threads into themes.\n\n${renderEvents(events, 2500)}`,
-      "medium",
-    );
+    return this.structured({
+      model: this.tiers.check,
+      schema: ThemeWire,
+      system: THEME_SYSTEM,
+      user: `Today is ${now.toISOString().slice(0, 10)}. Group these email threads into themes.\n\n${renderEvents(events, 2500)}`,
+      effort: "medium",
+    });
   }
 
   writeStory(req: StoryRequest) {
+    return this.structured(this.writeCall(req));
+  }
+
+  private writeCall(req: StoryRequest): Call<typeof StoryWire> {
     const parts = [renderRelatedPosts(req.relatedPosts), renderEvents(req.events)];
     if (req.theme) {
       parts.unshift(
@@ -180,16 +190,20 @@ export class AnthropicStoryModel implements StoryModel {
     const feedback = req.feedback?.length
       ? `<review_feedback>\nA fact-check of your previous draft found these unsupported statements. Remove or correct them:\n${req.feedback.map((f) => `- ${f}`).join("\n")}\n</review_feedback>`
       : "";
-    return this.structured(
-      this.tiers.write,
-      StoryWire,
-      storySystem(req.voice ?? DEFAULT_VOICE),
-      [{ text: `Write the post.\n\n${parts.join("\n\n")}`, cache: true }, { text: feedback }],
-      "medium",
-    );
+    return {
+      model: this.tiers.write,
+      schema: StoryWire,
+      system: storySystem(req.voice ?? DEFAULT_VOICE),
+      user: [{ text: `Write the post.\n\n${parts.join("\n\n")}`, cache: true }, { text: feedback }],
+      effort: "medium",
+    };
   }
 
   verifyStory(events: ModelEvent[], story: z.infer<typeof StoryWire>, voice?: Voice, rules?: string[]) {
+    return this.structured(this.verifyCall(events, story, voice, rules));
+  }
+
+  private verifyCall(events: ModelEvent[], story: z.infer<typeof StoryWire>, voice?: Voice, rules?: string[]): Call<typeof VerificationWire> {
     const draft = JSON.stringify({
       headline: story.headline,
       summary: story.summary,
@@ -197,19 +211,103 @@ export class AnthropicStoryModel implements StoryModel {
       whyItMatters: story.whyItMatters,
       visual: story.visual,
     });
-    return this.structured(
-      this.tiers.check,
-      VerificationWire,
-      verifySystem(voice ?? DEFAULT_VOICE),
+    return {
+      model: this.tiers.check,
+      schema: VerificationWire,
+      system: verifySystem(voice ?? DEFAULT_VOICE),
       // Rules and records first, cached: the second check after a rewrite differs only in the draft.
-      [
+      user: [
         {
           text: `${rules?.length ? `<rules>\nThe draft must also follow these rules. Report any statement that breaks one as unsupported, with the rule as the problem:\n${rules.map((r) => `- ${r}`).join("\n")}\n</rules>\n\n` : ""}${renderEvents(events)}`,
           cache: true,
         },
         { text: `<draft>\n${draft}\n</draft>` },
       ],
-      "medium",
-    );
+      effort: "medium",
+    };
   }
+
+  /**
+   * The batch version of a call. No fallbacks (the Batches API rejects them: a refusal comes back
+   * as a failed step and is run directly instead), and only the system prompt is marked for
+   * caching. Steps of one story are at least one cron run apart, so a cached copy of the records
+   * would expire before anything read it and only the cache-write premium would be paid.
+   */
+  private batchParams<T extends z.ZodType>({ model, schema, system, user, effort }: Call<T>): Anthropic.MessageCreateParamsNonStreaming {
+    return {
+      model,
+      max_tokens: 16000,
+      system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: typeof user === "string" ? user : user.filter((b) => b.text).map((b) => ({ type: "text" as const, text: b.text })) }],
+      output_config: { effort, format: zodOutputFormat(schema) },
+    };
+  }
+
+  async submitBatch(steps: BatchStep[]): Promise<string> {
+    const batch = await this.client.messages.batches.create({
+      requests: steps.map((step) => ({
+        custom_id: step.customId,
+        params: step.kind === "write" ? this.batchParams(this.writeCall(step.req)) : this.batchParams(this.verifyCall(step.events, step.story, step.voice, step.rules)),
+      })),
+    });
+    return batch.id;
+  }
+
+  async batchResults(batchId: string): Promise<Map<string, BatchStepResult> | null> {
+    let batch;
+    try {
+      batch = await this.client.messages.batches.retrieve(batchId);
+    } catch (err) {
+      // Deleted or never existed: nothing will come back, so every step in it is done another way.
+      if (err instanceof Anthropic.NotFoundError) return new Map();
+      throw err;
+    }
+    if (batch.processing_status !== "ended") return null;
+    const results = new Map<string, BatchStepResult>();
+    for await (const item of await this.client.messages.batches.results(batchId)) {
+      results.set(item.custom_id, this.readBatchResult(item));
+    }
+    return results;
+  }
+
+  private readBatchResult(item: Anthropic.Messages.Batches.MessageBatchIndividualResponse): BatchStepResult {
+    const r = item.result;
+    if (r.type !== "succeeded") return { ok: false, error: r.type === "errored" ? `Batch request failed: ${r.error.error.type}` : `Batch request ${r.type}` };
+    const message = r.message;
+    const usage = {
+      model: message.model,
+      input: message.usage.input_tokens ?? 0,
+      output: message.usage.output_tokens ?? 0,
+      cacheRead: message.usage.cache_read_input_tokens ?? 0,
+      cacheWrite: message.usage.cache_creation_input_tokens ?? 0,
+    };
+    if (message.stop_reason === "refusal") return { ok: false, error: "The model declined this request", usage };
+    if (message.stop_reason === "max_tokens") return { ok: false, error: "The model response was cut off", usage };
+    // Thinking blocks come first: the answer is the text block.
+    const text = message.content.find((b) => b.type === "text")?.text;
+    if (!text) return { ok: false, error: "The model returned no answer", usage };
+    try {
+      // The custom id ends in the step kind (see the pipeline's batch code).
+      if (item.custom_id.endsWith("-write")) return { ok: true, kind: "write", output: zodOutputFormat(StoryWire).parse(text), usage };
+      return { ok: true, kind: "verify", output: zodOutputFormat(VerificationWire).parse(text), usage };
+    } catch {
+      return { ok: false, error: "The model returned output that did not match the schema", usage };
+    }
+  }
+
+  chargeBatch(result: BatchStepResult) {
+    const u = result.usage;
+    if (!u) return;
+    count(this.batchUsage, u.model, { input_tokens: u.input, output_tokens: u.output, cache_read_input_tokens: u.cacheRead, cache_creation_input_tokens: u.cacheWrite });
+  }
+}
+
+/** Adds one response's tokens to a usage tally, under the model that actually answered. */
+function count(tally: ModelUsage, model: string, usage: { input_tokens?: number | null; output_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null }) {
+  const u = (tally[model] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 });
+  u.calls++;
+  u.input += usage.input_tokens ?? 0;
+  u.output += usage.output_tokens ?? 0;
+  u.cacheRead += usage.cache_read_input_tokens ?? 0;
+  u.cacheWrite += usage.cache_creation_input_tokens ?? 0;
 }

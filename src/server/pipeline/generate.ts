@@ -1,5 +1,5 @@
-import type { ModelEvent, RelatedPost, StoryModel } from "@/server/ai/model";
-import { VisualSpec, type StoryOutput } from "@/server/ai/schemas";
+import type { ModelEvent, RelatedPost, StoryModel, StoryRequest } from "@/server/ai/model";
+import { VisualSpec, type StoryOutput, type VerificationOutput } from "@/server/ai/schemas";
 import { sanitizeDisplayContent } from "@/lib/emoji";
 import { sensitiveRuleFlags } from "@/lib/policy";
 import { blockedTerms, detailInstruction, mentionsBlocked, type Detail } from "@/server/rules";
@@ -194,10 +194,44 @@ export async function generateStory(
   voice?: Voice,
   extra: { theme?: string; rules?: string[]; detail?: Detail; people?: StoryPeople } = {},
 ): Promise<ValidatedStory> {
+  const req = storyRequest(events, relatedPosts, intent, voice, extra);
+  const story = await model.writeStory(req);
+  const check = await model.verifyStory(events, story, voice, req.rules);
+  return completeStory(model, events, relatedPosts, privateSourceText, intent, voice, extra, story, check);
+}
+
+/** What the writer is asked for, from the same inputs as generateStory. */
+export function storyRequest(
+  events: ModelEvent[],
+  relatedPosts: RelatedPost[],
+  intent?: string,
+  voice?: Voice,
+  extra: { theme?: string; rules?: string[]; detail?: Detail } = {},
+): StoryRequest {
   const { theme, rules = [] } = extra;
   const detail = extra.detail ? detailInstruction(extra.detail) : undefined;
-  let story = await model.writeStory({ events, relatedPosts, intent, voice, theme, rules, detail });
-  let check = await model.verifyStory(events, story, voice, rules);
+  return { events, relatedPosts, intent, voice, theme, rules, detail };
+}
+
+/**
+ * The rest of generateStory once a draft and its fact-check are in, wherever they came from:
+ * rewrites once if the check found unsupported statements, then validates.
+ */
+export async function completeStory(
+  model: StoryModel,
+  events: ModelEvent[],
+  relatedPosts: RelatedPost[],
+  privateSourceText: string[],
+  intent: string | undefined,
+  voice: Voice | undefined,
+  extra: { theme?: string; rules?: string[]; detail?: Detail; people?: StoryPeople },
+  draft: StoryOutput,
+  firstCheck: VerificationOutput,
+): Promise<ValidatedStory> {
+  const { theme, rules = [] } = extra;
+  const detail = extra.detail ? detailInstruction(extra.detail) : undefined;
+  let story = draft;
+  let check = firstCheck;
   if (check.unsupported.length > 0) {
     story = await model.writeStory({
       events,
